@@ -4,6 +4,7 @@ import com.b2chat.ecommerce.dto.request.CreateOrderRequest;
 import com.b2chat.ecommerce.dto.request.UpdateOrderStatusRequest;
 import com.b2chat.ecommerce.dto.response.OrderResponse;
 import com.b2chat.ecommerce.entity.Order;
+import com.b2chat.ecommerce.entity.OrderItem;
 import com.b2chat.ecommerce.entity.Product;
 import com.b2chat.ecommerce.entity.User;
 import com.b2chat.ecommerce.exception.InsufficientStockException;
@@ -12,6 +13,7 @@ import com.b2chat.ecommerce.exception.ResourceNotFoundException;
 import com.b2chat.ecommerce.repository.OrderRepository;
 import com.b2chat.ecommerce.repository.ProductRepository;
 import com.b2chat.ecommerce.repository.UserRepository;
+import com.b2chat.ecommerce.service.NotificationService;
 import com.b2chat.ecommerce.service.impl.OrderServiceImpl;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -20,6 +22,10 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -137,5 +143,100 @@ class OrderServiceTest {
 
         assertThatThrownBy(() -> orderService.updateOrderStatus(1L, req))
                 .isInstanceOf(InvalidOrderStatusTransitionException.class);
+    }
+
+    @Test
+    @DisplayName("placeOrder — locks product IDs in ascending order to prevent deadlocks")
+    void placeOrder_locksProductIdsInSortedOrder() {
+        Product p2 = Product.builder().id(20L).name("Second")
+                .price(new BigDecimal("10.00")).stockQuantity(5).build();
+        Product p1 = Product.builder().id(10L).name("First")
+                .price(new BigDecimal("5.00")).stockQuantity(5).build();
+
+        CreateOrderRequest.OrderItemRequest req2 = new CreateOrderRequest.OrderItemRequest();
+        req2.setProductId(20L);
+        req2.setQuantity(1);
+        CreateOrderRequest.OrderItemRequest req1 = new CreateOrderRequest.OrderItemRequest();
+        req1.setProductId(10L);
+        req1.setQuantity(1);
+
+        CreateOrderRequest multiReq = new CreateOrderRequest();
+        multiReq.setUserId(1L);
+        multiReq.setItems(List.of(req2, req1)); // unsorted request order
+
+        given(userRepository.findById(1L)).willReturn(Optional.of(user));
+        given(productRepository.findAllByIdWithLock(List.of(10L, 20L))).willReturn(List.of(p1, p2));
+        given(orderRepository.save(any(Order.class))).willAnswer(inv -> {
+            Order o = inv.getArgument(0);
+            o.setId(200L);
+            return o;
+        });
+
+        OrderResponse resp = orderService.placeOrder(multiReq);
+
+        assertThat(resp.getId()).isEqualTo(200L);
+        then(productRepository).should().findAllByIdWithLock(List.of(10L, 20L));
+    }
+
+    @Test
+    @DisplayName("updateOrderStatus — restores product stock when transitioning to CANCELLED")
+    void updateOrderStatus_cancelled_restoresStock() {
+        product.setStockQuantity(45);
+        Order order = Order.builder().id(1L).user(user)
+                .status(Order.OrderStatus.PENDING)
+                .totalAmount(new BigDecimal("89.97"))
+                .items(new ArrayList<>())
+                .build();
+        order.getItems().add(OrderItem.builder()
+                .id(1L).order(order).product(product).quantity(3)
+                .unitPrice(product.getPrice()).build());
+
+        given(orderRepository.findByIdWithItems(1L)).willReturn(Optional.of(order));
+        given(productRepository.findAllByIdWithLock(List.of(10L))).willReturn(List.of(product));
+        given(orderRepository.save(any(Order.class))).willAnswer(inv -> inv.getArgument(0));
+
+        UpdateOrderStatusRequest req = new UpdateOrderStatusRequest();
+        req.setStatus(Order.OrderStatus.CANCELLED);
+
+        OrderResponse response = orderService.updateOrderStatus(1L, req);
+
+        assertThat(response.getStatus()).isEqualTo(Order.OrderStatus.CANCELLED);
+        assertThat(product.getStockQuantity()).isEqualTo(48); // restored 3
+    }
+
+    @Test
+    @DisplayName("getOrdersByUser — batches item fetch without N+1 queries and preserves page order")
+    void getOrdersByUser_batchFetchPreservesOrder() {
+        Pageable pageable = PageRequest.of(0, 2);
+        Order o2 = Order.builder().id(2L).user(user).status(Order.OrderStatus.PENDING)
+                .totalAmount(BigDecimal.TEN).items(new ArrayList<>()).build();
+        Order o1 = Order.builder().id(1L).user(user).status(Order.OrderStatus.COMPLETED)
+                .totalAmount(BigDecimal.ONE).items(new ArrayList<>()).build();
+
+        given(userRepository.existsById(1L)).willReturn(true);
+        given(orderRepository.findIdsByUserId(1L, pageable))
+                .willReturn(new PageImpl<>(List.of(2L, 1L), pageable, 2));
+        // Returned in arbitrary DB order [o1, o2]
+        given(orderRepository.findAllByIdInWithItems(List.of(2L, 1L)))
+                .willReturn(List.of(o1, o2));
+
+        Page<OrderResponse> page = orderService.getOrdersByUser(1L, pageable);
+
+        assertThat(page.getTotalElements()).isEqualTo(2);
+        assertThat(page.getContent()).extracting(OrderResponse::getId).containsExactly(2L, 1L);
+        then(orderRepository).should(never()).findByIdWithItems(anyLong());
+    }
+
+    @Test
+    @DisplayName("getOrdersByUser — returns empty page without batch query when user has no orders")
+    void getOrdersByUser_emptyPage() {
+        Pageable pageable = PageRequest.of(0, 10);
+        given(userRepository.existsById(1L)).willReturn(true);
+        given(orderRepository.findIdsByUserId(1L, pageable)).willReturn(Page.empty(pageable));
+
+        Page<OrderResponse> page = orderService.getOrdersByUser(1L, pageable);
+
+        assertThat(page).isEmpty();
+        then(orderRepository).should(never()).findAllByIdInWithItems(anyList());
     }
 }

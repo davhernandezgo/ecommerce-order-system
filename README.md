@@ -71,7 +71,9 @@
 
 ### Key Design Choices
 
-- **Pessimistic write locks** on `products` during order placement prevent overselling under concurrent load.
+- **Pessimistic write locks** on `products` (acquired in deterministic sorted ID order) during order placement prevent overselling and lock-order deadlocks under concurrent load.
+- **Automatic stock restoration** on order cancellation returns reserved inventory safely inside the status transition transaction.
+- **O(1) batch pagination** in `getOrdersByUser` uses a two-step ID query + batch `JOIN FETCH` to avoid N+1 queries while preserving SQL-level `LIMIT/OFFSET`.
 - **`@Async` thread pool** (`orderTaskExecutor`) sends email notifications without blocking the HTTP response.
 - **Status transition guard** — only legal transitions are allowed (see table below).
 - **Redis caching** with 10-minute TTL on the product catalog; cache is evicted on every mutation.

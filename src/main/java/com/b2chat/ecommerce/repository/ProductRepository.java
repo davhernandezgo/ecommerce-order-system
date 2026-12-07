@@ -22,7 +22,7 @@ public interface ProductRepository extends JpaRepository<Product, Long> {
     @Query("SELECT p FROM Product p WHERE p.id = :id")
     Optional<Product> findByIdWithLock(@Param("id") Long id);
 
-    @Query("SELECT p FROM Product p WHERE p.id IN :ids")
+    @Query("SELECT p FROM Product p WHERE p.id IN :ids ORDER BY p.id ASC")
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     List<Product> findAllByIdWithLock(@Param("ids") List<Long> ids);
 }

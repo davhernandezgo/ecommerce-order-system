@@ -18,6 +18,7 @@ import com.b2chat.ecommerce.service.OrderService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -26,7 +27,9 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
@@ -62,10 +65,11 @@ public class OrderServiceImpl implements OrderService {
         User user = userRepository.findById(request.getUserId())
                 .orElseThrow(() -> new ResourceNotFoundException("User", request.getUserId()));
 
-        // 2. Collect product IDs and lock rows
+        // 2. Collect product IDs in deterministic sorted order to prevent lock-order deadlocks
         List<Long> productIds = request.getItems().stream()
                 .map(CreateOrderRequest.OrderItemRequest::getProductId)
                 .distinct()
+                .sorted()
                 .collect(Collectors.toList());
 
         List<Product> lockedProducts = productRepository.findAllByIdWithLock(productIds);
@@ -149,6 +153,10 @@ public class OrderServiceImpl implements OrderService {
             throw new InvalidOrderStatusTransitionException(current.name(), newStatus.name());
         }
 
+        if (newStatus == Order.OrderStatus.CANCELLED && order.getItems() != null && !order.getItems().isEmpty()) {
+            restoreStockForCancelledOrder(order);
+        }
+
         order.setStatus(newStatus);
         Order updated = orderRepository.save(order);
         log.info("Order {} status updated: {} -> {}", id, current, newStatus);
@@ -167,11 +175,44 @@ public class OrderServiceImpl implements OrderService {
         if (!userRepository.existsById(userId)) {
             throw new ResourceNotFoundException("User", userId);
         }
-        return orderRepository.findByUserId(userId, pageable)
-                .map(order -> {
-                    // Eagerly load items for each order in the page
-                    orderRepository.findByIdWithItems(order.getId());
-                    return OrderResponse.from(order);
-                });
+
+        Page<Long> idPage = orderRepository.findIdsByUserId(userId, pageable);
+        if (idPage.isEmpty()) {
+            return Page.empty(pageable);
+        }
+
+        Map<Long, Order> ordersById = orderRepository.findAllByIdInWithItems(idPage.getContent()).stream()
+                .collect(Collectors.toMap(Order::getId, Function.identity()));
+
+        List<OrderResponse> content = idPage.getContent().stream()
+                .map(ordersById::get)
+                .filter(Objects::nonNull)
+                .map(OrderResponse::from)
+                .collect(Collectors.toList());
+
+        return new PageImpl<>(content, pageable, idPage.getTotalElements());
+    }
+
+    private void restoreStockForCancelledOrder(Order order) {
+        List<Long> productIds = order.getItems().stream()
+                .map(item -> item.getProduct().getId())
+                .distinct()
+                .sorted()
+                .collect(Collectors.toList());
+
+        if (productIds.isEmpty()) {
+            return;
+        }
+
+        Map<Long, Product> lockedProducts = productRepository.findAllByIdWithLock(productIds).stream()
+                .collect(Collectors.toMap(Product::getId, Function.identity()));
+
+        for (OrderItem item : order.getItems()) {
+            Product product = lockedProducts.get(item.getProduct().getId());
+            if (product != null) {
+                product.setStockQuantity(product.getStockQuantity() + item.getQuantity());
+            }
+        }
+        log.info("Restored stock for cancelled order {} ({} products)", order.getId(), lockedProducts.size());
     }
 }
