@@ -5,11 +5,13 @@ import com.b2chat.ecommerce.dto.request.UpdateOrderStatusRequest;
 import com.b2chat.ecommerce.dto.response.ApiResponse;
 import com.b2chat.ecommerce.dto.response.OrderResponse;
 import com.b2chat.ecommerce.service.OrderService;
+import com.b2chat.ecommerce.service.OrderService.OrderPlacementResult;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -26,16 +28,37 @@ import org.springframework.web.bind.annotation.*;
 @SecurityRequirement(name = "bearerAuth")
 public class OrderController {
 
+    private static final String IDEMPOTENCY_REPLAYED_HEADER = "Idempotency-Replayed";
+
     private final OrderService orderService;
 
     @PostMapping
     @PreAuthorize("isAuthenticated()")
-    @Operation(summary = "Place a new order (async processing + notification on reception)")
+    @Operation(summary = "Place a new order (supports Idempotency-Key header for safe retries)")
     public ResponseEntity<ApiResponse<OrderResponse>> placeOrder(
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
             @Valid @RequestBody CreateOrderRequest request) {
-        OrderResponse order = orderService.placeOrder(request);
-        return ResponseEntity.status(HttpStatus.CREATED)
-                .body(ApiResponse.success("Order placed successfully", order));
+        try {
+            OrderPlacementResult result = orderService.placeOrder(request, idempotencyKey);
+            if (result.replayed()) {
+                return ResponseEntity.ok()
+                        .header(IDEMPOTENCY_REPLAYED_HEADER, "true")
+                        .body(ApiResponse.success("Order already processed (idempotent replay)", result.order()));
+            }
+            ResponseEntity.BodyBuilder builder = ResponseEntity.status(HttpStatus.CREATED);
+            if (idempotencyKey != null && !idempotencyKey.isBlank()) {
+                builder.header(IDEMPOTENCY_REPLAYED_HEADER, "false");
+            }
+            return builder.body(ApiResponse.success("Order placed successfully", result.order()));
+        } catch (DataIntegrityViolationException ex) {
+            if (idempotencyKey != null && !idempotencyKey.isBlank()) {
+                OrderResponse replayed = orderService.resolveIdempotentReplay(idempotencyKey, request);
+                return ResponseEntity.ok()
+                        .header(IDEMPOTENCY_REPLAYED_HEADER, "true")
+                        .body(ApiResponse.success("Order already processed (idempotent replay)", replayed));
+            }
+            throw ex;
+        }
     }
 
     @GetMapping("/{id}")

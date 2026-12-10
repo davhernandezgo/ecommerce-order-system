@@ -71,8 +71,9 @@
 
 ### Key Design Choices
 
-- **Pessimistic write locks** on `products` (acquired in deterministic sorted ID order) during order placement prevent overselling and lock-order deadlocks under concurrent load.
-- **Automatic stock restoration** on order cancellation returns reserved inventory safely inside the status transition transaction.
+- **Pessimistic write locks** on `products` (acquired in deterministic sorted ID order with duplicate line-item merging) during order placement prevent overselling and lock-order deadlocks under concurrent load.
+- **Idempotent order placement** via optional `Idempotency-Key` HTTP header backed by a unique DB key and SHA-256 request-payload fingerprint (`200 OK` + `Idempotency-Replayed: true` on safe retry, `409 Conflict` on payload mismatch).
+- **Automatic stock restoration & cache eviction** on order placement and cancellation keep Redis/catalog caches synchronized with inventory mutations.
 - **O(1) batch pagination** in `getOrdersByUser` uses a two-step ID query + batch `JOIN FETCH` to avoid N+1 queries while preserving SQL-level `LIMIT/OFFSET`.
 - **`@Async` thread pool** (`orderTaskExecutor`) sends email notifications without blocking the HTTP response.
 - **Status transition guard** — only legal transitions are allowed (see table below).

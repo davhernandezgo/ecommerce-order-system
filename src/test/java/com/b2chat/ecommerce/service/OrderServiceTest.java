@@ -7,6 +7,7 @@ import com.b2chat.ecommerce.entity.Order;
 import com.b2chat.ecommerce.entity.OrderItem;
 import com.b2chat.ecommerce.entity.Product;
 import com.b2chat.ecommerce.entity.User;
+import com.b2chat.ecommerce.exception.IdempotencyConflictException;
 import com.b2chat.ecommerce.exception.InsufficientStockException;
 import com.b2chat.ecommerce.exception.InvalidOrderStatusTransitionException;
 import com.b2chat.ecommerce.exception.ResourceNotFoundException;
@@ -238,5 +239,97 @@ class OrderServiceTest {
 
         assertThat(page).isEmpty();
         then(orderRepository).should(never()).findAllByIdInWithItems(anyList());
+    }
+
+    @Test
+    @DisplayName("placeOrder — merges duplicate product line items before locking and deducting stock")
+    void placeOrder_mergesDuplicateProductLines() {
+        CreateOrderRequest.OrderItemRequest line1 = new CreateOrderRequest.OrderItemRequest();
+        line1.setProductId(10L);
+        line1.setQuantity(2);
+        CreateOrderRequest.OrderItemRequest line2 = new CreateOrderRequest.OrderItemRequest();
+        line2.setProductId(10L);
+        line2.setQuantity(3);
+
+        CreateOrderRequest dupReq = new CreateOrderRequest();
+        dupReq.setUserId(1L);
+        dupReq.setItems(List.of(line1, line2));
+
+        given(userRepository.findById(1L)).willReturn(Optional.of(user));
+        given(productRepository.findAllByIdWithLock(List.of(10L))).willReturn(List.of(product));
+        given(orderRepository.save(any(Order.class))).willAnswer(inv -> {
+            Order o = inv.getArgument(0);
+            o.setId(300L);
+            return o;
+        });
+
+        OrderResponse resp = orderService.placeOrder(dupReq);
+
+        assertThat(resp.getItems()).hasSize(1);
+        assertThat(resp.getItems().get(0).getQuantity()).isEqualTo(5);
+        assertThat(product.getStockQuantity()).isEqualTo(45);
+    }
+
+    @Test
+    @DisplayName("placeOrder — replays existing order when Idempotency-Key and payload match")
+    void placeOrder_idempotentReplay() {
+        given(userRepository.findById(1L)).willReturn(Optional.of(user));
+        given(productRepository.findAllByIdWithLock(List.of(10L))).willReturn(List.of(product));
+        given(orderRepository.findByIdempotencyKeyWithItems("idem-key-1"))
+                .willReturn(Optional.empty());
+
+        Order[] stored = new Order[1];
+        given(orderRepository.saveAndFlush(any(Order.class))).willAnswer(inv -> {
+            Order o = inv.getArgument(0);
+            o.setId(400L);
+            stored[0] = o;
+            return o;
+        });
+
+        OrderService.OrderPlacementResult first = orderService.placeOrder(orderRequest, "idem-key-1");
+        assertThat(first.replayed()).isFalse();
+        assertThat(first.order().getId()).isEqualTo(400L);
+        assertThat(product.getStockQuantity()).isEqualTo(48);
+
+        given(orderRepository.findByIdempotencyKeyWithItems("idem-key-1"))
+                .willReturn(Optional.of(stored[0]));
+
+        OrderService.OrderPlacementResult second = orderService.placeOrder(orderRequest, "idem-key-1");
+        assertThat(second.replayed()).isTrue();
+        assertThat(second.order().getId()).isEqualTo(400L);
+        assertThat(product.getStockQuantity()).isEqualTo(48); // unchanged on replay
+        then(notificationService).should(times(1)).sendOrderReceivedNotification(any(Order.class));
+    }
+
+    @Test
+    @DisplayName("placeOrder — throws IdempotencyConflictException when Idempotency-Key reused with different payload")
+    void placeOrder_idempotentConflict() {
+        given(userRepository.findById(1L)).willReturn(Optional.of(user));
+        given(productRepository.findAllByIdWithLock(List.of(10L))).willReturn(List.of(product));
+        given(orderRepository.findByIdempotencyKeyWithItems("idem-key-2"))
+                .willReturn(Optional.empty());
+
+        Order[] stored = new Order[1];
+        given(orderRepository.saveAndFlush(any(Order.class))).willAnswer(inv -> {
+            Order o = inv.getArgument(0);
+            o.setId(401L);
+            stored[0] = o;
+            return o;
+        });
+
+        orderService.placeOrder(orderRequest, "idem-key-2");
+
+        CreateOrderRequest.OrderItemRequest modifiedItem = new CreateOrderRequest.OrderItemRequest();
+        modifiedItem.setProductId(10L);
+        modifiedItem.setQuantity(9);
+        CreateOrderRequest modifiedReq = new CreateOrderRequest();
+        modifiedReq.setUserId(1L);
+        modifiedReq.setItems(List.of(modifiedItem));
+
+        given(orderRepository.findByIdempotencyKeyWithItems("idem-key-2"))
+                .willReturn(Optional.of(stored[0]));
+
+        assertThatThrownBy(() -> orderService.placeOrder(modifiedReq, "idem-key-2"))
+                .isInstanceOf(IdempotencyConflictException.class);
     }
 }

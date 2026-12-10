@@ -7,6 +7,7 @@ import com.b2chat.ecommerce.entity.Order;
 import com.b2chat.ecommerce.entity.OrderItem;
 import com.b2chat.ecommerce.entity.Product;
 import com.b2chat.ecommerce.entity.User;
+import com.b2chat.ecommerce.exception.IdempotencyConflictException;
 import com.b2chat.ecommerce.exception.InsufficientStockException;
 import com.b2chat.ecommerce.exception.InvalidOrderStatusTransitionException;
 import com.b2chat.ecommerce.exception.ResourceNotFoundException;
@@ -17,6 +18,8 @@ import com.b2chat.ecommerce.service.NotificationService;
 import com.b2chat.ecommerce.service.OrderService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.annotation.Caching;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
@@ -24,19 +27,26 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
  * Business logic for order placement and lifecycle management.
  *
- * Stock deduction is protected with pessimistic write locks to prevent
- * over-selling under concurrent load.
+ * Stock deduction is protected with deterministic sorted pessimistic write locks to prevent
+ * over-selling and lock-order deadlocks under concurrent load. Optional Idempotency-Key
+ * support prevents duplicate orders across client retries.
  */
 @Slf4j
 @Service
@@ -60,21 +70,70 @@ public class OrderServiceImpl implements OrderService {
 
     @Override
     @Transactional
+    @Caching(evict = {
+            @CacheEvict(value = "products", allEntries = true),
+            @CacheEvict(value = "productList", allEntries = true)
+    })
     public OrderResponse placeOrder(CreateOrderRequest request) {
+        return executePlaceOrder(request, null).order();
+    }
+
+    @Override
+    @Transactional
+    @Caching(evict = {
+            @CacheEvict(value = "products", allEntries = true),
+            @CacheEvict(value = "productList", allEntries = true)
+    })
+    public OrderPlacementResult placeOrder(CreateOrderRequest request, String idempotencyKey) {
+        return executePlaceOrder(request, idempotencyKey);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public OrderResponse resolveIdempotentReplay(String idempotencyKey, CreateOrderRequest request) {
+        String normalizedKey = normalizeKey(idempotencyKey);
+        if (normalizedKey == null) {
+            throw new IllegalArgumentException("Idempotency-Key must not be blank");
+        }
+        Map<Long, Integer> mergedQuantities = mergeQuantitiesSorted(request);
+        String fingerprint = computeFingerprint(request.getUserId(), mergedQuantities);
+
+        Order existing = orderRepository.findByIdempotencyKeyWithItems(normalizedKey)
+                .orElseThrow(() -> new ResourceNotFoundException("Order with Idempotency-Key " + normalizedKey + " not found"));
+
+        if (!Objects.equals(existing.getRequestFingerprint(), fingerprint)) {
+            throw new IdempotencyConflictException(
+                    "Idempotency-Key '" + normalizedKey + "' was already used with a different order payload");
+        }
+        return OrderResponse.from(existing);
+    }
+
+    private OrderPlacementResult executePlaceOrder(CreateOrderRequest request, String idempotencyKey) {
+        String normalizedKey = normalizeKey(idempotencyKey);
+        Map<Long, Integer> mergedQuantities = mergeQuantitiesSorted(request);
+        String fingerprint = normalizedKey != null ? computeFingerprint(request.getUserId(), mergedQuantities) : null;
+
+        if (normalizedKey != null) {
+            Optional<Order> existingOpt = orderRepository.findByIdempotencyKeyWithItems(normalizedKey);
+            if (existingOpt.isPresent()) {
+                Order existing = existingOpt.get();
+                if (!Objects.equals(existing.getRequestFingerprint(), fingerprint)) {
+                    throw new IdempotencyConflictException(
+                            "Idempotency-Key '" + normalizedKey + "' was already used with a different order payload");
+                }
+                log.info("Idempotent replay for key={}, returning existing order id={}", normalizedKey, existing.getId());
+                return new OrderPlacementResult(OrderResponse.from(existing), true);
+            }
+        }
+
         // 1. Validate user
         User user = userRepository.findById(request.getUserId())
                 .orElseThrow(() -> new ResourceNotFoundException("User", request.getUserId()));
 
-        // 2. Collect product IDs in deterministic sorted order to prevent lock-order deadlocks
-        List<Long> productIds = request.getItems().stream()
-                .map(CreateOrderRequest.OrderItemRequest::getProductId)
-                .distinct()
-                .sorted()
-                .collect(Collectors.toList());
-
+        // 2. Acquire pessimistic locks in deterministic ascending product ID order
+        List<Long> productIds = new ArrayList<>(mergedQuantities.keySet());
         List<Product> lockedProducts = productRepository.findAllByIdWithLock(productIds);
 
-        // Ensure all requested products were found
         if (lockedProducts.size() != productIds.size()) {
             Set<Long> foundIds = lockedProducts.stream().map(Product::getId).collect(Collectors.toSet());
             productIds.stream()
@@ -84,34 +143,37 @@ public class OrderServiceImpl implements OrderService {
         }
 
         Map<Long, Product> productMap = lockedProducts.stream()
-                .collect(Collectors.toMap(Product::getId, p -> p));
+                .collect(Collectors.toMap(Product::getId, Function.identity()));
 
         // 3. Build order
         Order order = Order.builder()
                 .user(user)
                 .status(Order.OrderStatus.PENDING)
+                .idempotencyKey(normalizedKey)
+                .requestFingerprint(fingerprint)
                 .items(new ArrayList<>())
                 .build();
 
         BigDecimal total = BigDecimal.ZERO;
 
-        for (CreateOrderRequest.OrderItemRequest itemReq : request.getItems()) {
-            Product product = productMap.get(itemReq.getProductId());
+        for (Map.Entry<Long, Integer> entry : mergedQuantities.entrySet()) {
+            Product product = productMap.get(entry.getKey());
+            int requestedQty = entry.getValue();
 
             // 4. Validate stock
-            if (product.getStockQuantity() < itemReq.getQuantity()) {
+            if (product.getStockQuantity() < requestedQty) {
                 throw new InsufficientStockException(
-                        product.getName(), itemReq.getQuantity(), product.getStockQuantity());
+                        product.getName(), requestedQty, product.getStockQuantity());
             }
 
             // 5. Deduct stock
-            product.setStockQuantity(product.getStockQuantity() - itemReq.getQuantity());
+            product.setStockQuantity(product.getStockQuantity() - requestedQty);
 
             // 6. Build order item (price snapshot at order time)
             OrderItem item = OrderItem.builder()
                     .order(order)
                     .product(product)
-                    .quantity(itemReq.getQuantity())
+                    .quantity(requestedQty)
                     .unitPrice(product.getPrice())
                     .build();
 
@@ -121,14 +183,16 @@ public class OrderServiceImpl implements OrderService {
 
         order.setTotalAmount(total);
 
-        // 7. Persist (cascade saves OrderItems)
-        Order saved = orderRepository.save(order);
+        // 7. Persist (flush immediately when idempotencyKey is set so unique-constraint races surface cleanly)
+        Order saved = normalizedKey != null
+                ? orderRepository.saveAndFlush(order)
+                : orderRepository.save(order);
         log.info("Order placed: id={}, userId={}, total={}", saved.getId(), user.getId(), total);
 
         // 8. Async notification on reception
         notificationService.sendOrderReceivedNotification(saved);
 
-        return OrderResponse.from(saved);
+        return new OrderPlacementResult(OrderResponse.from(saved), false);
     }
 
     @Override
@@ -141,6 +205,10 @@ public class OrderServiceImpl implements OrderService {
 
     @Override
     @Transactional
+    @Caching(evict = {
+            @CacheEvict(value = "products", allEntries = true, condition = "#request.status.name() == 'CANCELLED'"),
+            @CacheEvict(value = "productList", allEntries = true, condition = "#request.status.name() == 'CANCELLED'")
+    })
     public OrderResponse updateOrderStatus(Long id, UpdateOrderStatusRequest request) {
         Order order = orderRepository.findByIdWithItems(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Order", id));
@@ -161,7 +229,6 @@ public class OrderServiceImpl implements OrderService {
         Order updated = orderRepository.save(order);
         log.info("Order {} status updated: {} -> {}", id, current, newStatus);
 
-        // Bonus: notify on completion
         if (newStatus == Order.OrderStatus.COMPLETED) {
             notificationService.sendOrderCompletedNotification(updated);
         }
@@ -214,5 +281,35 @@ public class OrderServiceImpl implements OrderService {
             }
         }
         log.info("Restored stock for cancelled order {} ({} products)", order.getId(), lockedProducts.size());
+    }
+
+    private static Map<Long, Integer> mergeQuantitiesSorted(CreateOrderRequest request) {
+        Map<Long, Integer> merged = new TreeMap<>();
+        for (CreateOrderRequest.OrderItemRequest item : request.getItems()) {
+            merged.merge(item.getProductId(), item.getQuantity(), Integer::sum);
+        }
+        return merged;
+    }
+
+    private static String normalizeKey(String idempotencyKey) {
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            return null;
+        }
+        return idempotencyKey.trim();
+    }
+
+    private static String computeFingerprint(Long userId, Map<Long, Integer> sortedQuantities) {
+        StringBuilder canonical = new StringBuilder();
+        canonical.append(userId).append('|');
+        for (Map.Entry<Long, Integer> entry : sortedQuantities.entrySet()) {
+            canonical.append(entry.getKey()).append(':').append(entry.getValue()).append(',');
+        }
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(canonical.toString().getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 algorithm unavailable", e);
+        }
     }
 }
