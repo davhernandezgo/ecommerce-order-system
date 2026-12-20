@@ -210,7 +210,7 @@ public class OrderServiceImpl implements OrderService {
             @CacheEvict(value = "productList", allEntries = true, condition = "#request.status.name() == 'CANCELLED'")
     })
     public OrderResponse updateOrderStatus(Long id, UpdateOrderStatusRequest request) {
-        Order order = orderRepository.findByIdWithItems(id)
+        Order order = orderRepository.findByIdWithLock(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Order", id));
 
         Order.OrderStatus newStatus = request.getStatus();

@@ -119,7 +119,7 @@ class OrderServiceTest {
                 .status(Order.OrderStatus.PENDING).items(new ArrayList<>())
                 .totalAmount(BigDecimal.TEN).build();
 
-        given(orderRepository.findByIdWithItems(1L)).willReturn(Optional.of(order));
+        given(orderRepository.findByIdWithLock(1L)).willReturn(Optional.of(order));
         given(orderRepository.save(any(Order.class))).willAnswer(inv -> inv.getArgument(0));
 
         UpdateOrderStatusRequest req = new UpdateOrderStatusRequest();
@@ -137,7 +137,7 @@ class OrderServiceTest {
                 .status(Order.OrderStatus.COMPLETED).items(new ArrayList<>())
                 .totalAmount(BigDecimal.TEN).build();
 
-        given(orderRepository.findByIdWithItems(1L)).willReturn(Optional.of(order));
+        given(orderRepository.findByIdWithLock(1L)).willReturn(Optional.of(order));
 
         UpdateOrderStatusRequest req = new UpdateOrderStatusRequest();
         req.setStatus(Order.OrderStatus.PENDING);
@@ -192,7 +192,7 @@ class OrderServiceTest {
                 .id(1L).order(order).product(product).quantity(3)
                 .unitPrice(product.getPrice()).build());
 
-        given(orderRepository.findByIdWithItems(1L)).willReturn(Optional.of(order));
+        given(orderRepository.findByIdWithLock(1L)).willReturn(Optional.of(order));
         given(productRepository.findAllByIdWithLock(List.of(10L))).willReturn(List.of(product));
         given(orderRepository.save(any(Order.class))).willAnswer(inv -> inv.getArgument(0));
 

@@ -1,6 +1,8 @@
 package com.b2chat.ecommerce.controller;
 
 import com.b2chat.ecommerce.dto.request.CreateOrderRequest;
+import com.b2chat.ecommerce.dto.request.UpdateOrderStatusRequest;
+import com.b2chat.ecommerce.entity.Order;
 import com.b2chat.ecommerce.entity.Product;
 import com.b2chat.ecommerce.entity.User;
 import com.b2chat.ecommerce.repository.OrderRepository;
@@ -34,6 +36,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @SpringBootTest
@@ -228,5 +231,70 @@ class OrderConcurrencyIntegrationTest {
         assertThat(returnedOrderIds).hasSize(1);
         assertThat(orderRepository.count()).isEqualTo(1);
         assertThat(productRepository.findById(scarceProduct.getId()).orElseThrow().getStockQuantity()).isEqualTo(3);
+    }
+
+    @Test
+    @DisplayName("Concurrent cancellations on the same order restore stock exactly once under order lock")
+    void concurrentOrderCancellation_restoresStockExactlyOnce() throws Exception {
+        CreateOrderRequest.OrderItemRequest item = new CreateOrderRequest.OrderItemRequest();
+        item.setProductId(scarceProduct.getId());
+        item.setQuantity(3);
+        CreateOrderRequest req = new CreateOrderRequest();
+        req.setUserId(savedUser.getId());
+        req.setItems(List.of(item));
+
+        MvcResult created = mockMvc.perform(post("/api/v1/orders")
+                        .with(user("david-concurrency@example.com"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(req)))
+                .andExpect(status().isCreated())
+                .andReturn();
+
+        long orderId = objectMapper.readTree(created.getResponse().getContentAsString())
+                .path("data").path("id").asLong();
+        assertThat(productRepository.findById(scarceProduct.getId()).orElseThrow().getStockQuantity()).isEqualTo(2);
+
+        UpdateOrderStatusRequest cancelReq = new UpdateOrderStatusRequest();
+        cancelReq.setStatus(Order.OrderStatus.CANCELLED);
+        String cancelPayload = objectMapper.writeValueAsString(cancelReq);
+
+        int threads = 8;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        AtomicInteger succeeded = new AtomicInteger();
+        AtomicInteger rejected = new AtomicInteger();
+        List<Future<?>> futures = new ArrayList<>();
+
+        for (int i = 0; i < threads; i++) {
+            futures.add(pool.submit(() -> {
+                ready.countDown();
+                start.await();
+                int status = mockMvc.perform(put("/api/v1/orders/{id}/status", orderId)
+                                .with(user("david-concurrency@example.com"))
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(cancelPayload))
+                        .andReturn()
+                        .getResponse()
+                        .getStatus();
+                if (status == 200) {
+                    succeeded.incrementAndGet();
+                } else if (status == 400 || status == 409) {
+                    rejected.incrementAndGet();
+                }
+                return null;
+            }));
+        }
+
+        ready.await();
+        start.countDown();
+        for (Future<?> f : futures) {
+            f.get(15, TimeUnit.SECONDS);
+        }
+        pool.shutdown();
+
+        assertThat(succeeded.get()).isEqualTo(1);
+        assertThat(rejected.get()).isEqualTo(threads - 1);
+        assertThat(productRepository.findById(scarceProduct.getId()).orElseThrow().getStockQuantity()).isEqualTo(5);
     }
 }

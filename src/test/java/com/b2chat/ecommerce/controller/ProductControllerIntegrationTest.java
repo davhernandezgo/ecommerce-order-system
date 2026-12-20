@@ -10,6 +10,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.http.MediaType;
 import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.test.context.ActiveProfiles;
@@ -85,5 +87,21 @@ class ProductControllerIntegrationTest {
         mockMvc.perform(delete("/api/v1/products/1"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.success").value(true));
+    }
+
+    @Test
+    @DisplayName("GET /api/v1/products/search — public, returns paginated filtered products")
+    void searchProducts_public_returns200() throws Exception {
+        ProductResponse p = ProductResponse.builder()
+                .id(1L).name("Mechanical Keyboard").price(new BigDecimal("120.00")).stockQuantity(5).build();
+        given(productService.searchProducts(any(), any(), any(), any(), any()))
+                .willReturn(new PageImpl<>(List.of(p), PageRequest.of(0, 20), 1));
+
+        mockMvc.perform(get("/api/v1/products/search")
+                        .param("q", "keyboard")
+                        .param("inStockOnly", "true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.content[0].name").value("Mechanical Keyboard"))
+                .andExpect(jsonPath("$.data.totalElements").value(1));
     }
 }

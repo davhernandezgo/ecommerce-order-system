@@ -40,6 +40,14 @@ jobs:
           path: target/surefire-reports/**
           if-no-files-found: ignore
 
+      - name: Upload JaCoCo Coverage Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-coverage
+          path: target/site/jacoco/**
+          if-no-files-found: ignore
+
   docker-build:
     name: Docker Image Build Check
     needs: build-and-test
