@@ -13,6 +13,11 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.jpa.domain.Specification;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -81,5 +86,31 @@ class ProductServiceTest {
 
         assertThatThrownBy(() -> productService.deleteProduct(99L))
                 .isInstanceOf(ResourceNotFoundException.class);
+    }
+
+    @Test
+    @DisplayName("searchProducts — returns paginated products matching criteria")
+    @SuppressWarnings("unchecked")
+    void searchProducts_returnsPage() {
+        Pageable pageable = PageRequest.of(0, 10);
+        Product p = Product.builder().id(1L).name("Mechanical Keyboard")
+                .price(new BigDecimal("120.00")).stockQuantity(5).build();
+        given(productRepository.findAll(any(Specification.class), eq(pageable)))
+                .willReturn(new PageImpl<>(List.of(p), pageable, 1));
+
+        Page<ProductResponse> page = productService.searchProducts(
+                "keyboard", new BigDecimal("50"), new BigDecimal("200"), true, pageable);
+
+        assertThat(page.getTotalElements()).isEqualTo(1);
+        assertThat(page.getContent().get(0).getName()).isEqualTo("Mechanical Keyboard");
+    }
+
+    @Test
+    @DisplayName("searchProducts — rejects minPrice > maxPrice with IllegalArgumentException")
+    void searchProducts_invalidPriceRange() {
+        assertThatThrownBy(() -> productService.searchProducts(
+                null, new BigDecimal("200"), new BigDecimal("50"), false, PageRequest.of(0, 10)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("minPrice");
     }
 }

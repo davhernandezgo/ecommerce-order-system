@@ -220,13 +220,14 @@ Authorization: Bearer <token>
 
 ### Products
 
-| Method   | Path             | Auth | Description              |
-|----------|------------------|------|--------------------------|
-| `POST`   | `/products`      | Yes  | Create a new product     |
-| `GET`    | `/products`      | No   | List all products        |
-| `GET`    | `/products/{id}` | No   | Get product by ID        |
-| `PUT`    | `/products/{id}` | Yes  | Update product details   |
-| `DELETE` | `/products/{id}` | Yes  | Delete a product         |
+| Method   | Path               | Auth | Description                                       |
+|----------|--------------------|------|---------------------------------------------------|
+| `POST`   | `/products`        | Yes  | Create a new product                              |
+| `GET`    | `/products`        | No   | List all products                                 |
+| `GET`    | `/products/search` | No   | Search & filter products (`q`, `minPrice`, `maxPrice`, `inStockOnly`, pagination) |
+| `GET`    | `/products/{id}`   | No   | Get product by ID                                 |
+| `PUT`    | `/products/{id}`   | Yes  | Update product details                            |
+| `DELETE` | `/products/{id}`   | Yes  | Delete a product                                  |
 
 ### Orders
 

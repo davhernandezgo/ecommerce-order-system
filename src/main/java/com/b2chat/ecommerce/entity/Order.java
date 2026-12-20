@@ -56,6 +56,9 @@ public class Order {
     @UpdateTimestamp
     private LocalDateTime updatedAt;
 
+    @Version
+    private Long version;
+
     public enum OrderStatus {
         PENDING, PROCESSING, COMPLETED, CANCELLED
     }
