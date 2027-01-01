@@ -4,6 +4,8 @@ import com.b2chat.ecommerce.dto.request.CreateOrderRequest;
 import com.b2chat.ecommerce.dto.request.UpdateOrderStatusRequest;
 import com.b2chat.ecommerce.dto.response.ApiResponse;
 import com.b2chat.ecommerce.dto.response.OrderResponse;
+import com.b2chat.ecommerce.dto.response.OrderSummaryResponse;
+import com.b2chat.ecommerce.entity.Order;
 import com.b2chat.ecommerce.service.OrderService;
 import com.b2chat.ecommerce.service.OrderService.OrderPlacementResult;
 import io.swagger.v3.oas.annotations.Operation;
@@ -12,10 +14,16 @@ import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.web.PageableDefault;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
+
+import java.math.BigDecimal;
 
 /**
  * REST controller for order lifecycle management.
@@ -59,6 +67,26 @@ public class OrderController {
             }
             throw ex;
         }
+    }
+
+    @GetMapping
+    @PreAuthorize("isAuthenticated()")
+    @Operation(summary = "Search and filter orders with pagination")
+    public ResponseEntity<ApiResponse<Page<OrderResponse>>> searchOrders(
+            @RequestParam(value = "userId", required = false) Long userId,
+            @RequestParam(value = "status", required = false) Order.OrderStatus status,
+            @RequestParam(value = "minTotal", required = false) BigDecimal minTotal,
+            @RequestParam(value = "maxTotal", required = false) BigDecimal maxTotal,
+            @PageableDefault(size = 20, sort = "createdAt", direction = Sort.Direction.DESC) Pageable pageable) {
+        return ResponseEntity.ok(ApiResponse.success(
+                orderService.searchOrders(userId, status, minTotal, maxTotal, pageable)));
+    }
+
+    @GetMapping("/summary")
+    @PreAuthorize("isAuthenticated()")
+    @Operation(summary = "Get aggregated order counts by status and active revenue")
+    public ResponseEntity<ApiResponse<OrderSummaryResponse>> getOrderSummary() {
+        return ResponseEntity.ok(ApiResponse.success(orderService.getOrderSummary()));
     }
 
     @GetMapping("/{id}")

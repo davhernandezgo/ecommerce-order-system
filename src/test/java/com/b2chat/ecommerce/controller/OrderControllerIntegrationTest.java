@@ -136,4 +136,91 @@ class OrderControllerIntegrationTest {
         assertThat(productRepository.findById(savedProductA.getId()).orElseThrow().getStockQuantity()).isEqualTo(10);
         assertThat(productRepository.findById(savedProductB.getId()).orElseThrow().getStockQuantity()).isEqualTo(20);
     }
+
+    @Test
+    @WithMockUser
+    @DisplayName("GET /api/v1/orders & /summary — filters orders, aggregates active revenue, and maps bad payloads to 400")
+    void searchAndSummaryEndpoints_filterAndValidateInputs() throws Exception {
+        CreateOrderRequest.OrderItemRequest itemA = new CreateOrderRequest.OrderItemRequest();
+        itemA.setProductId(savedProductA.getId());
+        itemA.setQuantity(2); // 200.00
+
+        CreateOrderRequest req1 = new CreateOrderRequest();
+        req1.setUserId(savedUser.getId());
+        req1.setItems(List.of(itemA));
+
+        MvcResult r1 = mockMvc.perform(post("/api/v1/orders")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(req1)))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long order1Id = objectMapper.readTree(r1.getResponse().getContentAsString()).path("data").path("id").asLong();
+
+        CreateOrderRequest.OrderItemRequest itemB = new CreateOrderRequest.OrderItemRequest();
+        itemB.setProductId(savedProductB.getId());
+        itemB.setQuantity(1); // 50.00
+
+        CreateOrderRequest req2 = new CreateOrderRequest();
+        req2.setUserId(savedUser.getId());
+        req2.setItems(List.of(itemB));
+
+        MvcResult r2 = mockMvc.perform(post("/api/v1/orders")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(req2)))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long order2Id = objectMapper.readTree(r2.getResponse().getContentAsString()).path("data").path("id").asLong();
+
+        // Cancel order 2 -> should be excluded from activeRevenue
+        UpdateOrderStatusRequest cancelReq = new UpdateOrderStatusRequest();
+        cancelReq.setStatus(Order.OrderStatus.CANCELLED);
+        mockMvc.perform(put("/api/v1/orders/{id}/status", order2Id)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(cancelReq)))
+                .andExpect(status().isOk());
+
+        // Search PENDING orders with minTotal=100
+        mockMvc.perform(get("/api/v1/orders")
+                        .param("status", "PENDING")
+                        .param("minTotal", "100.00"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalElements").value(1))
+                .andExpect(jsonPath("$.data.content[0].id").value(order1Id));
+
+        // Summary aggregates counts and activeRevenue (200.00)
+        mockMvc.perform(get("/api/v1/orders/summary"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalOrders").value(2))
+                .andExpect(jsonPath("$.data.pendingOrders").value(1))
+                .andExpect(jsonPath("$.data.cancelledOrders").value(1))
+                .andExpect(jsonPath("$.data.activeRevenue").value(200.00));
+
+        // Invalid status query param -> 400 Bad Request (not 500)
+        mockMvc.perform(get("/api/v1/orders").param("status", "INVALID_STATUS"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false));
+
+        // Malformed JSON body -> 400 Bad Request (not 500)
+        mockMvc.perform(post("/api/v1/orders")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{invalid-json"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false));
+    }
+
+    @Test
+    @DisplayName("Security hardening — /actuator/info stays public while /actuator/metrics, /api/v1/users GET, and /api/v1/orders require auth")
+    void securityEndpoints_enforceLeastPrivilege() throws Exception {
+        mockMvc.perform(get("/actuator/info"))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/actuator/metrics"))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(get("/api/v1/users"))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(get("/api/v1/orders"))
+                .andExpect(status().isForbidden());
+    }
 }

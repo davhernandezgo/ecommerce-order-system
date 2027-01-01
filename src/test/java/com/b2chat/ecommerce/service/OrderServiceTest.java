@@ -3,6 +3,7 @@ package com.b2chat.ecommerce.service;
 import com.b2chat.ecommerce.dto.request.CreateOrderRequest;
 import com.b2chat.ecommerce.dto.request.UpdateOrderStatusRequest;
 import com.b2chat.ecommerce.dto.response.OrderResponse;
+import com.b2chat.ecommerce.dto.response.OrderSummaryResponse;
 import com.b2chat.ecommerce.entity.Order;
 import com.b2chat.ecommerce.entity.OrderItem;
 import com.b2chat.ecommerce.entity.Product;
@@ -27,6 +28,7 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.jpa.domain.Specification;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -331,5 +333,49 @@ class OrderServiceTest {
 
         assertThatThrownBy(() -> orderService.placeOrder(modifiedReq, "idem-key-2"))
                 .isInstanceOf(IdempotencyConflictException.class);
+    }
+
+    @Test
+    @DisplayName("searchOrders — validates bounds and hydrates paged results without N+1")
+    @SuppressWarnings("unchecked")
+    void searchOrders_validatesAndHydrates() {
+        Pageable pageable = PageRequest.of(0, 10);
+
+        assertThatThrownBy(() -> orderService.searchOrders(null, null, new BigDecimal("-1"), null, pageable))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> orderService.searchOrders(null, null, new BigDecimal("100"), new BigDecimal("50"), pageable))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        Order o1 = Order.builder().id(11L).user(user).status(Order.OrderStatus.COMPLETED)
+                .totalAmount(new BigDecimal("99.00")).items(new ArrayList<>()).build();
+        given(orderRepository.findAll(any(Specification.class), eq(pageable)))
+                .willReturn(new PageImpl<>(List.of(o1), pageable, 1));
+        given(orderRepository.findAllByIdInWithItems(List.of(11L))).willReturn(List.of(o1));
+
+        Page<OrderResponse> page = orderService.searchOrders(1L, Order.OrderStatus.COMPLETED,
+                new BigDecimal("50.00"), new BigDecimal("150.00"), pageable);
+
+        assertThat(page.getTotalElements()).isEqualTo(1);
+        assertThat(page.getContent().get(0).getId()).isEqualTo(11L);
+    }
+
+    @Test
+    @DisplayName("getOrderSummary — aggregates status counts and active revenue")
+    void getOrderSummary_returnsAggregates() {
+        given(orderRepository.countByStatus(Order.OrderStatus.PENDING)).willReturn(2L);
+        given(orderRepository.countByStatus(Order.OrderStatus.PROCESSING)).willReturn(1L);
+        given(orderRepository.countByStatus(Order.OrderStatus.COMPLETED)).willReturn(3L);
+        given(orderRepository.countByStatus(Order.OrderStatus.CANCELLED)).willReturn(1L);
+        given(orderRepository.sumTotalAmountByStatusNot(Order.OrderStatus.CANCELLED))
+                .willReturn(new BigDecimal("750.50"));
+
+        OrderSummaryResponse summary = orderService.getOrderSummary();
+
+        assertThat(summary.getTotalOrders()).isEqualTo(7L);
+        assertThat(summary.getPendingOrders()).isEqualTo(2L);
+        assertThat(summary.getProcessingOrders()).isEqualTo(1L);
+        assertThat(summary.getCompletedOrders()).isEqualTo(3L);
+        assertThat(summary.getCancelledOrders()).isEqualTo(1L);
+        assertThat(summary.getActiveRevenue()).isEqualByComparingTo("750.50");
     }
 }
