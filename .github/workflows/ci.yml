@@ -29,8 +29,13 @@ jobs:
           distribution: 'temurin'
           cache: maven
 
-      - name: Build and Verify with Maven
-        run: mvn -B clean verify --file pom.xml
+      - name: Check scaffold hygiene
+        run: |
+          test -f LICENSE
+          test -f .github/PULL_REQUEST_TEMPLATE.md
+
+      - name: Build, Test & Enforce JaCoCo Coverage Gate
+        run: mvn -B -ntp clean verify --file pom.xml
 
       - name: Upload Surefire Test Reports
         if: always()

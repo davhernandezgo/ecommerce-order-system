@@ -233,7 +233,9 @@ Authorization: Bearer <token>
 
 | Method | Path                    | Auth | Description                          |
 |--------|-------------------------|------|--------------------------------------|
-| `POST` | `/orders`               | Yes  | Place a new order                    |
+| `POST` | `/orders`               | Yes  | Place a new order (`Idempotency-Key` supported) |
+| `GET`  | `/orders`               | Yes  | Search & filter orders (`userId`, `status`, `minTotal`, `maxTotal`, pagination) |
+| `GET`  | `/orders/summary`       | Yes  | Aggregated order status counts & active revenue |
 | `GET`  | `/orders/{id}`          | Yes  | Get order details by ID              |
 | `PUT`  | `/orders/{id}/status`   | Yes  | Update order status                  |
 

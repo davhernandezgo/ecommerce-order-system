@@ -40,11 +40,11 @@ public class SecurityConfig {
             .authorizeHttpRequests(auth -> auth
                 // Public endpoints
                 .requestMatchers("/api/v1/auth/**").permitAll()
-                .requestMatchers("/api/v1/users").permitAll()          // Registration
+                .requestMatchers(HttpMethod.POST, "/api/v1/users").permitAll() // Registration only
                 .requestMatchers(HttpMethod.GET, "/api/v1/products", "/api/v1/products/**").permitAll()
-                // Swagger / Actuator
+                // Swagger / Public Actuator probes
                 .requestMatchers("/swagger-ui/**", "/api-docs/**", "/swagger-ui.html").permitAll()
-                .requestMatchers("/actuator/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/actuator/health", "/actuator/info").permitAll()
                 // Everything else requires authentication
                 .anyRequest().authenticated()
             )

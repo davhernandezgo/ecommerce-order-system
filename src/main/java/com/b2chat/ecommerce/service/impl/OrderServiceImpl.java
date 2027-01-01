@@ -3,6 +3,7 @@ package com.b2chat.ecommerce.service.impl;
 import com.b2chat.ecommerce.dto.request.CreateOrderRequest;
 import com.b2chat.ecommerce.dto.request.UpdateOrderStatusRequest;
 import com.b2chat.ecommerce.dto.response.OrderResponse;
+import com.b2chat.ecommerce.dto.response.OrderSummaryResponse;
 import com.b2chat.ecommerce.entity.Order;
 import com.b2chat.ecommerce.entity.OrderItem;
 import com.b2chat.ecommerce.entity.Product;
@@ -16,6 +17,7 @@ import com.b2chat.ecommerce.repository.ProductRepository;
 import com.b2chat.ecommerce.repository.UserRepository;
 import com.b2chat.ecommerce.service.NotificationService;
 import com.b2chat.ecommerce.service.OrderService;
+import jakarta.persistence.criteria.Predicate;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.cache.annotation.CacheEvict;
@@ -23,6 +25,7 @@ import org.springframework.cache.annotation.Caching;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -258,6 +261,80 @@ public class OrderServiceImpl implements OrderService {
                 .collect(Collectors.toList());
 
         return new PageImpl<>(content, pageable, idPage.getTotalElements());
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Page<OrderResponse> searchOrders(Long userId,
+                                            Order.OrderStatus status,
+                                            BigDecimal minTotal,
+                                            BigDecimal maxTotal,
+                                            Pageable pageable) {
+        if (minTotal != null && minTotal.compareTo(BigDecimal.ZERO) < 0) {
+            throw new IllegalArgumentException("minTotal must not be negative");
+        }
+        if (maxTotal != null && maxTotal.compareTo(BigDecimal.ZERO) < 0) {
+            throw new IllegalArgumentException("maxTotal must not be negative");
+        }
+        if (minTotal != null && maxTotal != null && minTotal.compareTo(maxTotal) > 0) {
+            throw new IllegalArgumentException("minTotal cannot exceed maxTotal");
+        }
+
+        Specification<Order> spec = (root, query, cb) -> {
+            List<Predicate> predicates = new ArrayList<>();
+            if (userId != null) {
+                predicates.add(cb.equal(root.get("user").get("id"), userId));
+            }
+            if (status != null) {
+                predicates.add(cb.equal(root.get("status"), status));
+            }
+            if (minTotal != null) {
+                predicates.add(cb.greaterThanOrEqualTo(root.get("totalAmount"), minTotal));
+            }
+            if (maxTotal != null) {
+                predicates.add(cb.lessThanOrEqualTo(root.get("totalAmount"), maxTotal));
+            }
+            return cb.and(predicates.toArray(Predicate[]::new));
+        };
+
+        Page<Order> orderPage = orderRepository.findAll(spec, pageable);
+        if (orderPage.isEmpty()) {
+            return Page.empty(pageable);
+        }
+
+        List<Long> ids = orderPage.getContent().stream()
+                .map(Order::getId)
+                .toList();
+
+        Map<Long, Order> hydratedById = orderRepository.findAllByIdInWithItems(ids).stream()
+                .collect(Collectors.toMap(Order::getId, Function.identity()));
+
+        List<OrderResponse> content = ids.stream()
+                .map(hydratedById::get)
+                .filter(Objects::nonNull)
+                .map(OrderResponse::from)
+                .collect(Collectors.toList());
+
+        return new PageImpl<>(content, pageable, orderPage.getTotalElements());
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public OrderSummaryResponse getOrderSummary() {
+        long pending = orderRepository.countByStatus(Order.OrderStatus.PENDING);
+        long processing = orderRepository.countByStatus(Order.OrderStatus.PROCESSING);
+        long completed = orderRepository.countByStatus(Order.OrderStatus.COMPLETED);
+        long cancelled = orderRepository.countByStatus(Order.OrderStatus.CANCELLED);
+        BigDecimal activeRevenue = orderRepository.sumTotalAmountByStatusNot(Order.OrderStatus.CANCELLED);
+
+        return OrderSummaryResponse.builder()
+                .totalOrders(pending + processing + completed + cancelled)
+                .pendingOrders(pending)
+                .processingOrders(processing)
+                .completedOrders(completed)
+                .cancelledOrders(cancelled)
+                .activeRevenue(activeRevenue != null ? activeRevenue : BigDecimal.ZERO)
+                .build();
     }
 
     private void restoreStockForCancelledOrder(Order order) {
